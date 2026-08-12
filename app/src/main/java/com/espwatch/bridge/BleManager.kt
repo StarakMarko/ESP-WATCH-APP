@@ -9,173 +9,113 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
-import android.os.ParcelUuid
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
-import kotlin.coroutines.resume
 
-/**
- * Manages BLE scan, connect, MTU negotiation, and characteristic write operations.
- *
- * All Android BLE callbacks are bridged into Kotlin coroutines using [CompletableDeferred]
- * and [suspendCancellableCoroutine]. This class is used by both the foreground service
- * (to write glucose + weather CSV data) and the UI (to write config settings).
- */
 @SuppressLint("MissingPermission")
 class BleManager(private val context: Context) {
+    private val bluetoothAdapter: BluetoothAdapter? by lazy {
+        val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        bluetoothManager.adapter
+    }
 
     companion object {
         private const val TAG = "BleManager"
-
-        /** ESP32 watch advertised service UUID */
+        
+        // Timeout for connection when testing manual sync
+        private const val CONNECT_TIMEOUT_MS = 10000L 
+        
         val SERVICE_UUID: UUID = UUID.fromString("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
-
-        /** Characteristic for glucose + weather CSV data */
         val DATA_CHAR_UUID: UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8")
-
-        /** Characteristic for configuration commands */
-        val CONFIG_CHAR_UUID: UUID = UUID.fromString("a1b2c3d4-e5f6-7890-1234-56789abcdef0")
-
-        private const val SCAN_TIMEOUT_MS = 10_000L
-        private const val CONNECT_TIMEOUT_MS = 15_000L
+        val SETTINGS_CHAR_UUID: UUID = UUID.fromString("a1b2c3d4-e5f6-7890-1234-56789abcdef0")
     }
 
-    private val bluetoothManager =
-        context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-    private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
-
-    /** Result of a BLE write operation */
     sealed class BleResult {
-        data object Success : BleResult()
+        object Success : BleResult()
         data class Error(val message: String) : BleResult()
     }
 
-    // ────────────────────────────────────────────────────────────────────────────
-    // Public API
-    // ────────────────────────────────────────────────────────────────────────────
-
     /**
-     * Scans for the ESP32 watch, connects, negotiates MTU, and writes [payload]
-     * to the given [characteristicUuid]. Disconnects immediately after write.
-     *
-     * This is a suspend function safe to call from any coroutine scope.
+     * Connects to [macAddress], waiting for it to appear in the air if necessary (autoConnect=true).
+     * Requests MTU 256, discovers services, writes [payload] to [characteristicUuid], and disconnects.
      */
-    suspend fun writeToCharacteristic(
+    suspend fun connectAndWrite(
+        macAddress: String,
         characteristicUuid: UUID,
-        payload: String
-    ): BleResult = withContext(Dispatchers.IO) {
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
-            return@withContext BleResult.Error("Bluetooth is disabled or unavailable")
-        }
-
-        try {
-            val device = scanForDevice()
-            if (device == null) {
-                return@withContext BleResult.Error("ESP32 watch not found (scan timed out)")
-            }
-            Log.d(TAG, "Device found: ${device.address}, proceeding to connect…")
-            connectAndWrite(device, characteristicUuid, payload)
-        } catch (e: Exception) {
-            Log.e(TAG, "BLE operation failed", e)
-            BleResult.Error(e.message ?: "Unknown BLE error")
-        }
+        payload: String,
+        maxRetries: Int = 3
+    ): BleResult {
+        return connectAndWriteMultiple(macAddress, listOf(characteristicUuid to payload), maxRetries)
     }
 
-    // ────────────────────────────────────────────────────────────────────────────
-    // BLE Scan
-    // ────────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Scans for a BLE device advertising [SERVICE_UUID].
-     * Returns the first matching [BluetoothDevice], or null if not found within [SCAN_TIMEOUT_MS].
-     */
-    private suspend fun scanForDevice(): BluetoothDevice? {
-        val scanner = bluetoothAdapter?.bluetoothLeScanner
-        if (scanner == null) {
-            Log.e(TAG, "BLE scanner unavailable — is Bluetooth on?")
-            return null
+    suspend fun connectAndWriteMultiple(
+        macAddress: String,
+        writes: List<Pair<UUID, String>>,
+        maxRetries: Int = 3
+    ): BleResult {
+        if (bluetoothAdapter == null || !bluetoothAdapter!!.isEnabled) {
+            return BleResult.Error("Bluetooth is disabled")
         }
 
-        return try {
-            withTimeout(SCAN_TIMEOUT_MS) {
-                suspendCancellableCoroutine { cont ->
-                    val scanCallback = object : ScanCallback() {
-                        override fun onScanResult(callbackType: Int, result: ScanResult) {
-                            Log.d(TAG, "Scan hit: ${result.device.address} (RSSI ${result.rssi})")
-                            scanner.stopScan(this)
-                            if (cont.isActive) cont.resume(result.device)
-                        }
+        val device: BluetoothDevice = try {
+            bluetoothAdapter!!.getRemoteDevice(macAddress)
+        } catch (e: IllegalArgumentException) {
+            return BleResult.Error("Invalid MAC Address: $macAddress")
+        }
 
-                        override fun onScanFailed(errorCode: Int) {
-                            Log.e(TAG, "BLE scan failed, errorCode=$errorCode")
-                            if (cont.isActive) cont.resume(null)
-                        }
+        var lastError = "Unknown error"
+
+        for (attempt in 1..maxRetries) {
+            Log.d(TAG, "connectAndWriteMultiple attempt $attempt for $macAddress")
+
+            // Wait if device is currently bonding (PIN dialog might be open)
+            while (device.bondState == BluetoothDevice.BOND_BONDING) {
+                Log.d(TAG, "Device is bonding. Waiting 2 seconds...")
+                kotlinx.coroutines.delay(2000)
+            }
+
+            val result = performBleWrites(device, writes)
+            if (result is BleResult.Success) {
+                return result
+            }
+
+            lastError = (result as BleResult.Error).message
+            Log.w(TAG, "Attempt $attempt failed: $lastError")
+
+            if (attempt < maxRetries) {
+                // If it failed and triggered bonding, wait for user
+                if (device.bondState == BluetoothDevice.BOND_BONDING) {
+                    Log.d(TAG, "Bonding started, waiting for user to enter PIN...")
+                    while (device.bondState == BluetoothDevice.BOND_BONDING) {
+                        kotlinx.coroutines.delay(2000)
                     }
-
-                    val scanFilter = ScanFilter.Builder()
-                        .setServiceUuid(ParcelUuid(SERVICE_UUID))
-                        .build()
-
-                    val scanSettings = ScanSettings.Builder()
-                        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                        .build()
-
-                    Log.d(TAG, "Starting BLE scan (timeout ${SCAN_TIMEOUT_MS}ms)…")
-                    scanner.startScan(listOf(scanFilter), scanSettings, scanCallback)
-
-                    // Clean up scanner if coroutine is cancelled (e.g. on timeout)
-                    cont.invokeOnCancellation {
-                        Log.d(TAG, "Scan cancelled — stopping scanner")
-                        try {
-                            scanner.stopScan(scanCallback)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Error stopping scan on cancellation", e)
-                        }
-                    }
+                } else {
+                    kotlinx.coroutines.delay(3000)
                 }
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.w(TAG, "BLE scan timed out after ${SCAN_TIMEOUT_MS}ms — watch not in range")
-            null
         }
+        return BleResult.Error("Failed after $maxRetries attempts. Last error: $lastError")
     }
 
-    // ────────────────────────────────────────────────────────────────────────────
-    // BLE Connect → MTU → Discover → Write → Disconnect
-    // ────────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Connects to [device], requests MTU 256, discovers services, writes [payload]
-     * to [characteristicUuid], then disconnects.
-     *
-     * Each BLE callback event is bridged to a [CompletableDeferred] so the coroutine
-     * suspends cleanly until the callback fires.
-     */
-    private suspend fun connectAndWrite(
+    private suspend fun performBleWrites(
         device: BluetoothDevice,
-        characteristicUuid: UUID,
-        payload: String
+        writes: List<Pair<UUID, String>>
     ): BleResult {
-        // One-shot deferreds for each BLE callback we need to wait for
         val connected = CompletableDeferred<Boolean>()
         val mtuChanged = CompletableDeferred<Int>()
         val servicesDiscovered = CompletableDeferred<Boolean>()
-        val writeCompleted = CompletableDeferred<Boolean>()
+        var currentWriteDeferred: CompletableDeferred<Boolean>? = null
+        var writeStatus = -1
 
         var gatt: BluetoothGatt? = null
 
         val gattCallback = object : BluetoothGattCallback() {
-
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                 Log.d(TAG, "onConnectionStateChange: newState=$newState, status=$status")
                 when (newState) {
@@ -183,15 +123,10 @@ class BleManager(private val context: Context) {
                         connected.complete(true)
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
-                        // Only fail the connection if we haven't connected yet
-                        if (!connected.isCompleted) {
-                            connected.complete(false)
-                        }
-                        // If we disconnect unexpectedly mid-operation, complete any
-                        // pending deferreds with failure so we don't hang
+                        if (!connected.isCompleted) connected.complete(false)
                         if (!mtuChanged.isCompleted) mtuChanged.complete(-1)
                         if (!servicesDiscovered.isCompleted) servicesDiscovered.complete(false)
-                        if (!writeCompleted.isCompleted) writeCompleted.complete(false)
+                        currentWriteDeferred?.let { if (!it.isCompleted) it.complete(false) }
                     }
                 }
             }
@@ -212,29 +147,38 @@ class BleManager(private val context: Context) {
                 characteristic: BluetoothGattCharacteristic,
                 status: Int
             ) {
-                Log.d(TAG, "onCharacteristicWrite: status=$status")
-                writeCompleted.complete(status == BluetoothGatt.GATT_SUCCESS)
+                Log.d(TAG, "onCharacteristicWrite: UUID=${characteristic.uuid} status=$status")
+                writeStatus = status
+                currentWriteDeferred?.complete(status == BluetoothGatt.GATT_SUCCESS)
             }
         }
 
         try {
-            return withTimeout(CONNECT_TIMEOUT_MS) {
-
-                // ── Step 1: Connect GATT ──
-                gatt = device.connectGatt(
-                    context,
-                    false,           // autoConnect = false for direct connection
-                    gattCallback,
-                    BluetoothDevice.TRANSPORT_LE
-                )
-                Log.d(TAG, "GATT connectGatt() called for ${device.address}")
+            return kotlinx.coroutines.withTimeout(CONNECT_TIMEOUT_MS) {
+                Log.d(TAG, "Connecting to ${device.address} (autoConnect=true, timeout=10s)...")
+                
+                // 1. Explicitly specify TRANSPORT_LE to avoid Android deciding to use BR/EDR
+                gatt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                    device.connectGatt(
+                        context,
+                        true, // autoConnect = true is often required if the device isn't cached
+                        gattCallback,
+                        BluetoothDevice.TRANSPORT_LE
+                    )
+                } else {
+                    device.connectGatt(
+                        context,
+                        true,
+                        gattCallback
+                    )
+                }
 
                 if (!connected.await()) {
                     return@withTimeout BleResult.Error("Failed to connect to ${device.address}")
                 }
-                Log.d(TAG, "✓ Connected")
+                Log.d(TAG, "✓ Connected!")
 
-                // ── Step 2: Request MTU ──
+                // Request MTU
                 gatt!!.requestMtu(256)
                 val negotiatedMtu = mtuChanged.await()
                 if (negotiatedMtu < 0) {
@@ -242,65 +186,109 @@ class BleManager(private val context: Context) {
                 }
                 Log.d(TAG, "✓ MTU negotiated: $negotiatedMtu bytes")
 
-                // ── Step 3: Discover services ──
+                // Discover services
                 gatt!!.discoverServices()
                 if (!servicesDiscovered.await()) {
                     return@withTimeout BleResult.Error("Service discovery failed")
                 }
                 Log.d(TAG, "✓ Services discovered")
 
-                // ── Step 4: Find service & characteristic ──
+                // Find service
                 val service = gatt!!.getService(SERVICE_UUID)
                 if (service == null) {
-                    Log.e(TAG, "Service $SERVICE_UUID not found. Available services:")
-                    gatt!!.services?.forEach { s ->
-                        Log.e(TAG, "  → ${s.uuid}")
+                    return@withTimeout BleResult.Error("Service $SERVICE_UUID not found")
+                }
+
+                for ((uuid, writePayload) in writes) {
+                    val characteristic = service.getCharacteristic(uuid)
+                    if (characteristic == null) {
+                        return@withTimeout BleResult.Error("Characteristic $uuid not found")
                     }
-                    return@withTimeout BleResult.Error("Service $SERVICE_UUID not found on device")
-                }
 
-                val characteristic = service.getCharacteristic(characteristicUuid)
-                if (characteristic == null) {
-                    Log.e(TAG, "Characteristic $characteristicUuid not found. Available:")
-                    service.characteristics?.forEach { c ->
-                        Log.e(TAG, "  → ${c.uuid}")
+                    val payloadBytes = writePayload.toByteArray(Charsets.UTF_8)
+                    Log.d(TAG, "Writing ${payloadBytes.size} bytes to $uuid...")
+
+                    @Suppress("DEPRECATION")
+                    characteristic.value = payloadBytes
+                    characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    
+                    currentWriteDeferred = CompletableDeferred()
+
+                    @Suppress("DEPRECATION")
+                    val writeStarted = gatt!!.writeCharacteristic(characteristic)
+                    if (!writeStarted) {
+                        return@withTimeout BleResult.Error("writeCharacteristic() returned false for $uuid")
                     }
-                    return@withTimeout BleResult.Error("Characteristic $characteristicUuid not found")
+
+                    if (!currentWriteDeferred!!.await()) {
+                        return@withTimeout BleResult.Error("Characteristic write failed for $uuid (status $writeStatus)")
+                    }
+                    Log.d(TAG, "✓ Write successful for $uuid")
                 }
 
-                // ── Step 5: Write payload ──
-                val payloadBytes = payload.toByteArray(Charsets.UTF_8)
-                Log.d(TAG, "Writing ${payloadBytes.size} bytes to ${characteristicUuid}…")
-
-                @Suppress("DEPRECATION")
-                characteristic.value = payloadBytes
-                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-
-                @Suppress("DEPRECATION")
-                val writeStarted = gatt!!.writeCharacteristic(characteristic)
-                if (!writeStarted) {
-                    return@withTimeout BleResult.Error("writeCharacteristic() returned false — check characteristic permissions")
-                }
-
-                if (!writeCompleted.await()) {
-                    return@withTimeout BleResult.Error("Characteristic write failed (GATT error)")
-                }
-
-                Log.d(TAG, "✓ Write successful!")
+                Log.d(TAG, "✓ All writes successful!")
                 BleResult.Success
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "BLE connect/write timed out after ${CONNECT_TIMEOUT_MS}ms", e)
-            return BleResult.Error("BLE operation timed out")
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            Log.e(TAG, "BLE connect/write timed out after 10000ms", e)
+            return BleResult.Error("Watch connection timed out (10s)")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "BLE SecurityException (missing permissions?)", e)
+            return BleResult.Error("Missing BLE permissions")
+        } catch (e: Throwable) {
+            Log.e(TAG, "Unexpected error during BLE connection", e)
+            return BleResult.Error("Unexpected error: ${e.message}")
         } finally {
-            // ── Always clean up — disconnect + close to save ESP32 battery ──
+            // 3. CRITICAL CLEANUP: Disconnect and Close MUST be called
             try {
                 gatt?.disconnect()
                 gatt?.close()
-                Log.d(TAG, "GATT disconnected and closed")
+                Log.d(TAG, "GATT client disconnected and closed.")
             } catch (e: Exception) {
                 Log.w(TAG, "Error during GATT cleanup", e)
             }
+        }
+    }
+
+    private var scanCallback: ScanCallback? = null
+
+    /**
+     * Scans continuously and calls [onDeviceFound] when a device is seen.
+     */
+    fun startScan(onDeviceFound: (BluetoothDevice, Int) -> Unit) {
+        if (bluetoothAdapter == null || !bluetoothAdapter!!.isEnabled) return
+        val scanner = bluetoothAdapter!!.bluetoothLeScanner ?: return
+
+        scanCallback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                result?.device?.let { device ->
+                    if (result.scanRecord?.serviceUuids?.any { it.uuid == SERVICE_UUID } == true) {
+                        onDeviceFound(device, result.rssi)
+                    }
+                }
+            }
+            override fun onScanFailed(errorCode: Int) {
+                Log.e(TAG, "Scan failed: $errorCode")
+            }
+        }
+
+        Log.d(TAG, "Starting scan for devices...")
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+        scanner.startScan(null, settings, scanCallback)
+    }
+
+    /**
+     * Stops the ongoing scan.
+     */
+    fun stopScan() {
+        if (bluetoothAdapter == null || !bluetoothAdapter!!.isEnabled) return
+        val scanner = bluetoothAdapter!!.bluetoothLeScanner ?: return
+        scanCallback?.let {
+            scanner.stopScan(it)
+            scanCallback = null
+            Log.d(TAG, "Stopped scan.")
         }
     }
 }

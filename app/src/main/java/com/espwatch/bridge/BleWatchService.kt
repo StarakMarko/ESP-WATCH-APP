@@ -16,8 +16,9 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.cancel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -40,24 +41,113 @@ import kotlin.math.roundToInt
 class BleWatchService : Service() {
 
     companion object {
-        private const val TAG = "BleWatchService"
-        private const val NOTIFICATION_ID = 1
+        const val NOTIFICATION_ID = 101
+        const val XDRIP_ACTION = "com.eveningoutpost.dexdrip.BgEstimate"
 
-        // SharedPreferences keys — read by the UI to display status
         const val PREFS_NAME = "esp_watch_prefs"
+        const val KEY_SERVICE_RUNNING = "service_running"
         const val KEY_LAST_BG = "last_bg"
+        const val KEY_LAST_BG_RAW = "last_bg_raw"
         const val KEY_LAST_DIRECTION = "last_direction"
         const val KEY_LAST_DELTA = "last_delta"
         const val KEY_LAST_SYNC_TIME = "last_sync_time"
-        const val KEY_SERVICE_RUNNING = "service_running"
+        const val KEY_UNITS = "units"
+        const val KEY_WATCH_MAC = "watch_mac"
+        const val KEY_SYNC_STATUS = "sync_status" // "Syncing", "Success", "Failed"
 
-        /** xDrip+ broadcast action for new BG readings */
-        private const val XDRIP_ACTION = "com.eveningoutpost.dexdrip.BgEstimate"
+        const val MGDL_TO_MMOL = 18.0182
+        private const val TAG = "BleWatchService"
+
+        fun mapDirection(dir: String?): String {
+            if (dir == null) return "Flat"
+            val d = dir.lowercase()
+            return when {
+                d.contains("fortyfiveup") || d.contains("45up") || d.contains("up45") -> "FortyFiveUp"
+                d.contains("fortyfivedown") || d.contains("45down") || d.contains("down45") -> "FortyFiveDown"
+                d.contains("doubleup") || d == "upup" -> "DoubleUp"
+                d.contains("doubledown") || d == "downdown" -> "DoubleDown"
+                d.contains("singleup") || d == "up" -> "SingleUp"
+                d.contains("singledown") || d == "down" -> "SingleDown"
+                d.contains("flat") -> "Flat"
+                else -> "Flat"
+            }
+        }
+
+        /**
+         * Dedicated function to execute BLE transmission isolated from receiver lifecycles.
+         */
+        suspend fun syncGlucoseToWatch(
+            payload: String, 
+            context: Context, 
+            bleManager: BleManager, 
+            prefs: SharedPreferences
+        ): Boolean {
+            val mac = prefs.getString(KEY_WATCH_MAC, null)
+            if (mac.isNullOrEmpty()) {
+                Log.w(TAG, "No Watch MAC address configured - cannot send to watch.")
+                return false
+            }
+
+            prefs.edit().putString(KEY_SYNC_STATUS, "Fetching weather...").apply()
+            
+            var finalPayload = payload
+            try {
+                // Fetch weather forecast (returns 7 days by default from this API call, we need first 5)
+                val response = RetrofitClient.weatherApi.getForecast()
+                val daily = response.daily
+                
+                // Ensure we have at least 5 days of data
+                if (daily.weathercode.size >= 5 && daily.temperatureMax.size >= 5 && daily.temperatureMin.size >= 5) {
+                    val weatherPart = java.lang.StringBuilder()
+                    for (i in 0 until 5) {
+                        weatherPart.append(",${daily.weathercode[i]}")
+                        weatherPart.append(",${daily.temperatureMax[i].roundToInt()}")
+                        weatherPart.append(",${daily.temperatureMin[i].roundToInt()}")
+                    }
+                    finalPayload += weatherPart.toString()
+                    Log.d(TAG, "Successfully fetched weather. Using full payload (19 values).")
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to fetch weather: ${e.message}. Falling back to short payload (4 values).")
+            }
+
+            prefs.edit().putString(KEY_SYNC_STATUS, "Waiting for watch to wake...").apply()
+            Log.d(TAG, "Exact Background Glucose Payload being sent: $finalPayload")
+
+            // Write to GATT Client (Data and Settings Characteristics sequentially)
+            val realTimestamp = System.currentTimeMillis() / 1000
+            val timePayload = "TIME:$realTimestamp"
+
+            val writes = listOf(
+                Pair(BleManager.DATA_CHAR_UUID, finalPayload),
+                Pair(BleManager.SETTINGS_CHAR_UUID, timePayload)
+            )
+
+            val result = bleManager.connectAndWriteMultiple(mac, writes)
+
+            val now = System.currentTimeMillis()
+            when (result) {
+                is BleManager.BleResult.Success -> {
+                    prefs.edit()
+                        .putLong(KEY_LAST_SYNC_TIME, now)
+                        .putString(KEY_SYNC_STATUS, "Success")
+                        .apply()
+                    Log.d(TAG, "✓ Payload updated on GATT server")
+                    return true
+                }
+                is BleManager.BleResult.Error -> {
+                    prefs.edit().putString(KEY_SYNC_STATUS, "Failed: ${result.message}").apply()
+                    Log.e(TAG, "BLE Write failed: ${result.message}")
+                    return false
+                }
+            }
+        }
     }
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private lateinit var bleManager: BleManager
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeSyncJob: kotlinx.coroutines.Job? = null
     private lateinit var prefs: SharedPreferences
+    private lateinit var bleManager: BleManager
 
     // ────────────────────────────────────────────────────────────────────────────
     // BroadcastReceiver for xDrip+ BG estimates
@@ -65,26 +155,101 @@ class BleWatchService : Service() {
 
     private val bgReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            Log.d(TAG, "BroadcastReceiver onReceive FIRED for action: ${intent.action}")
             if (intent.action != XDRIP_ACTION) return
 
+            // Debug: log ALL extras from the intent so we can verify the exact keys
+            val extras = intent.extras
+            if (extras != null) {
+                Log.d(TAG, "═══ xDrip+ broadcast received with ${extras.size()} extras ═══")
+                for (key in extras.keySet()) {
+                    Log.d(TAG, "  Extra: '$key' = ${extras.get(key)} (${extras.get(key)?.javaClass?.simpleName})")
+                }
+            } else {
+                Log.w(TAG, "xDrip+ broadcast received but extras bundle is NULL!")
+            }
+
             // Extract glucose data from xDrip+ intent extras
-            val bgEstimate = intent.getDoubleExtra("bg_estimate", 0.0)
-            val bgDeltaName = intent.getStringExtra("bg_delta_name") ?: "Unknown"
-            val bgDelta = intent.getDoubleExtra("bgdelta", 0.0)
+            val bgEstimate = intent.getDoubleExtra("bg_estimate",
+                intent.getDoubleExtra("com.eveningoutpost.dexdrip.Extras.BgEstimate",
+                    intent.getDoubleExtra("extra_bg_estimate", 0.0)
+                )
+            )
+
+            val bgDeltaRaw = intent.getDoubleExtra("bgdelta",
+                intent.getDoubleExtra("com.eveningoutpost.dexdrip.Extras.BgSlope",
+                    intent.getDoubleExtra("extra_bg_slope", 0.0)
+                )
+            )
+            // Fallback: If delta is actually slope, convert it
+            val bgDelta = if (kotlin.math.abs(bgDeltaRaw) < 1.0 && bgDeltaRaw != 0.0) {
+                bgDeltaRaw * 1000.0 * 60.0 * 5.0
+            } else {
+                bgDeltaRaw
+            }
+
+            val directionStr = intent.getStringExtra("direction")
+                ?: intent.getStringExtra("bg_delta_name")
+                ?: intent.getStringExtra("com.eveningoutpost.dexdrip.Extras.BgSlopeName")
+                ?: "Flat"
+                
+            val bgSlopeName = mapDirection(directionStr)
+
             val timestamp = System.currentTimeMillis() / 1000
 
-            Log.d(TAG, "xDrip+ BG received: bg=$bgEstimate, direction=$bgDeltaName, delta=$bgDelta")
+            Log.d(TAG, "xDrip+ BG parsed: bg=$bgEstimate, direction=$bgSlopeName, delta=$bgDelta")
 
-            // Persist for UI display
+            // Persist for UI display — convert to user's preferred units
+            val useMmol = prefs.getString(KEY_UNITS, "mmol") == "mmol"
+            val displayBg = if (useMmol) {
+                String.format("%.1f", bgEstimate / MGDL_TO_MMOL)
+            } else {
+                bgEstimate.roundToInt().toString()
+            }
+            val displayDelta = if (useMmol) {
+                String.format("%.1f", bgDelta / MGDL_TO_MMOL)
+            } else {
+                String.format("%.1f", bgDelta)
+            }
+
             prefs.edit()
-                .putString(KEY_LAST_BG, bgEstimate.roundToInt().toString())
-                .putString(KEY_LAST_DIRECTION, bgDeltaName)
-                .putString(KEY_LAST_DELTA, String.format("%.1f", bgDelta))
+                .putString(KEY_LAST_BG, displayBg)
+                .putFloat(KEY_LAST_BG_RAW, bgEstimate.toFloat())  // always mg/dL
+                .putString(KEY_LAST_DIRECTION, bgSlopeName)
+                .putString(KEY_LAST_DELTA, displayDelta)
                 .apply()
 
-            // Fetch weather + construct CSV + BLE write (all async)
-            serviceScope.launch {
-                processAndSend(bgEstimate, bgDeltaName, bgDelta, timestamp)
+            // Extract BLE logic to a dedicated coroutine and track it
+            activeSyncJob?.cancel()
+            activeSyncJob = serviceScope.launch {
+                Log.d(TAG, "Launched IO Coroutine to sync glucose data")
+                
+                // Build CSV payload
+                val useMmol = prefs.getString(KEY_UNITS, "mmol") == "mmol"
+                val formattedBg = if (useMmol) {
+                    String.format(Locale.US, "%.1f", bgEstimate / MGDL_TO_MMOL)
+                } else {
+                    bgEstimate.roundToInt().toString()
+                }
+                
+                val formattedDelta = if (useMmol) {
+                    String.format(Locale.US, "%.1f", bgDelta / MGDL_TO_MMOL)
+                } else {
+                    bgDelta.roundToInt().toString()
+                }
+
+                // Exactly as requested by ESP32 parser: No spaces, no prefixes.
+                val payload = "${formattedBg},${bgSlopeName},${formattedDelta},${timestamp}"
+                
+                var success = false
+                while (!success && isActive) {
+                    Log.d(TAG, "Attempting BLE sync for payload...")
+                    success = syncGlucoseToWatch(payload, this@BleWatchService, bleManager, prefs)
+                    if (!success) {
+                        Log.d(TAG, "Sync failed. Waiting 60 seconds before retrying...")
+                        kotlinx.coroutines.delay(60_000)
+                    }
+                }
             }
         }
     }
@@ -110,10 +275,39 @@ class BleWatchService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "ACTION_SYNC_SETTINGS") {
+            val timeout = intent.getIntExtra("timeout", 15)
+            val nightMode = intent.getBooleanExtra("night_mode", false)
+            syncSettings(timeout, nightMode)
+            return START_STICKY
+        }
+        
         startForeground(NOTIFICATION_ID, createNotification("Listening for xDrip+ glucose data…"))
         prefs.edit().putBoolean(KEY_SERVICE_RUNNING, true).apply()
         Log.d(TAG, "Service started in foreground mode")
         return START_STICKY
+    }
+
+    private fun syncSettings(timeout: Int, nightMode: Boolean) {
+        serviceScope.launch {
+            val mac = prefs.getString(KEY_WATCH_MAC, null)
+            if (mac.isNullOrEmpty()) {
+                Log.w(TAG, "No Watch MAC address configured.")
+                return@launch
+            }
+            
+            val timeoutClamped = timeout.coerceIn(5, 60)
+            val night = if (nightMode) 1 else 0
+            val payload = "CONF:TIMEOUT=$timeoutClamped;NIGHT=$night"
+            
+            Log.d(TAG, "Syncing settings: $payload")
+            val result = bleManager.connectAndWrite(mac, BleManager.SETTINGS_CHAR_UUID, payload)
+            if (result is BleManager.BleResult.Success) {
+                Log.d(TAG, "✓ Settings synced successfully")
+            } else {
+                Log.e(TAG, "⚠ Failed to sync settings: ${(result as BleManager.BleResult.Error).message}")
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -129,72 +323,6 @@ class BleWatchService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    // ────────────────────────────────────────────────────────────────────────────
-    // Core Logic: Fetch Weather → Build CSV → BLE Write
-    // ────────────────────────────────────────────────────────────────────────────
-
-    private suspend fun processAndSend(
-        bgEstimate: Double,
-        bgDeltaName: String,
-        bgDelta: Double,
-        timestamp: Long
-    ) {
-        try {
-            // ── Step 1: Fetch weather forecast ──
-            updateNotification("Fetching weather data…")
-            val weather = try {
-                RetrofitClient.weatherApi.getForecast()
-            } catch (e: Exception) {
-                Log.e(TAG, "Weather API call failed — will use zeros", e)
-                null
-            }
-
-            // ── Step 2: Build CSV payload ──
-            // Format: BG,Direction,Delta,Timestamp,Code0,Max0,Min0,...,Code4,Max4,Min4
-            val csv = buildString {
-                append(bgEstimate.roundToInt())
-                append(',').append(bgDeltaName)
-                append(',').append(bgDelta.roundToInt())
-                append(',').append(timestamp)
-
-                if (weather != null && weather.daily.weathercode.size >= 5) {
-                    for (i in 0 until 5) {
-                        append(',').append(weather.daily.weathercode[i])
-                        append(',').append(weather.daily.temperatureMax[i].roundToInt())
-                        append(',').append(weather.daily.temperatureMin[i].roundToInt())
-                    }
-                } else {
-                    // Fill with zeros if weather data unavailable
-                    repeat(5) { append(",0,0,0") }
-                }
-            }
-            Log.d(TAG, "CSV payload (${ csv.length} chars): $csv")
-
-            // ── Step 3: Send via BLE ──
-            updateNotification("Connecting to ESP32 watch…")
-            val result = bleManager.writeToCharacteristic(BleManager.DATA_CHAR_UUID, csv)
-
-            when (result) {
-                is BleManager.BleResult.Success -> {
-                    val now = System.currentTimeMillis()
-                    prefs.edit().putLong(KEY_LAST_SYNC_TIME, now).apply()
-
-                    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))
-                    updateNotification("Last sync: $timeStr  •  BG: ${bgEstimate.roundToInt()} mg/dL")
-                    Log.d(TAG, "✓ BLE write successful, synced at $timeStr")
-                }
-
-                is BleManager.BleResult.Error -> {
-                    updateNotification("⚠ BLE error: ${result.message}")
-                    Log.e(TAG, "✗ BLE write failed: ${result.message}")
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "processAndSend() failed unexpectedly", e)
-            updateNotification("⚠ Error: ${e.message}")
-        }
-    }
 
     // ────────────────────────────────────────────────────────────────────────────
     // Notification Helpers

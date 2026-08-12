@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import android.bluetooth.BluetoothDevice
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -60,7 +61,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.clickable
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -161,13 +168,18 @@ fun MainScreen() {
     var lastDirection by remember { mutableStateOf(prefs.getString(BleWatchService.KEY_LAST_DIRECTION, "--") ?: "--") }
     var lastDelta by remember { mutableStateOf(prefs.getString(BleWatchService.KEY_LAST_DELTA, "--") ?: "--") }
     var lastSyncTime by remember { mutableLongStateOf(prefs.getLong(BleWatchService.KEY_LAST_SYNC_TIME, 0L)) }
+    var useMmol by remember { mutableStateOf(prefs.getString(BleWatchService.KEY_UNITS, "mmol") == "mmol") }
     var permissionsGranted by remember { mutableStateOf(false) }
 
     // ── Watch settings ──
     var screenTimeout by remember { mutableFloatStateOf(15f) }
     var nightMode by remember { mutableStateOf(false) }
     var syncingSettings by remember { mutableStateOf(false) }
-    var syncResult by remember { mutableStateOf<String?>(null) }
+    
+    // ── BLE Sync & MAC ──
+    var syncStatus by remember { mutableStateOf(prefs.getString(BleWatchService.KEY_SYNC_STATUS, "Waiting...")) }
+    var watchMac by remember { mutableStateOf(prefs.getString(BleWatchService.KEY_WATCH_MAC, null)) }
+    var showScannerDialog by remember { mutableStateOf(false) }
 
     // ── Permission launcher ──
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -183,6 +195,7 @@ fun MainScreen() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_SCAN)
                 add(Manifest.permission.BLUETOOTH_CONNECT)
+                add(Manifest.permission.BLUETOOTH_ADVERTISE)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -209,6 +222,8 @@ fun MainScreen() {
             lastDirection = prefs.getString(BleWatchService.KEY_LAST_DIRECTION, "--") ?: "--"
             lastDelta = prefs.getString(BleWatchService.KEY_LAST_DELTA, "--") ?: "--"
             lastSyncTime = prefs.getLong(BleWatchService.KEY_LAST_SYNC_TIME, 0L)
+            syncStatus = prefs.getString(BleWatchService.KEY_SYNC_STATUS, "Waiting...")
+            watchMac = prefs.getString(BleWatchService.KEY_WATCH_MAC, null)
         }
     }
 
@@ -258,6 +273,7 @@ fun MainScreen() {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             add(Manifest.permission.BLUETOOTH_SCAN)
                             add(Manifest.permission.BLUETOOTH_CONNECT)
+                            add(Manifest.permission.BLUETOOTH_ADVERTISE)
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             add(Manifest.permission.POST_NOTIFICATIONS)
@@ -270,6 +286,12 @@ fun MainScreen() {
             // ── 1. Service Status Card ──
             ServiceStatusCard(
                 isRunning = serviceRunning,
+                syncStatus = syncStatus ?: "Waiting...",
+                watchMac = watchMac,
+                isScanning = showScannerDialog,
+                onScanClick = {
+                    showScannerDialog = true
+                },
                 onToggle = {
                     val serviceIntent = Intent(context, BleWatchService::class.java)
                     if (serviceRunning) {
@@ -287,7 +309,33 @@ fun MainScreen() {
                 bg = lastBg,
                 direction = lastDirection,
                 delta = lastDelta,
-                lastSyncTime = lastSyncTime
+                lastSyncTime = lastSyncTime,
+                useMmol = useMmol,
+                onToggleUnits = {
+                    useMmol = !useMmol
+                    val unitStr = if (useMmol) "mmol" else "mgdl"
+                    prefs.edit().putString(BleWatchService.KEY_UNITS, unitStr).apply()
+                    // Re-convert the stored raw BG value to update display immediately
+                    val rawBg = prefs.getFloat(BleWatchService.KEY_LAST_BG_RAW, 0f)
+                    if (rawBg > 0f) {
+                        lastBg = if (useMmol) {
+                            String.format("%.1f", rawBg / BleWatchService.MGDL_TO_MMOL)
+                        } else {
+                            rawBg.toInt().toString()
+                        }
+                    }
+                },
+                onTestSync = {
+                    if (watchMac.isNullOrEmpty()) return@GlucoseDataCard
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        val timestamp = System.currentTimeMillis() / 1000
+                        val safeBg = lastBg.replace(",", ".")
+                        val safeDelta = lastDelta.replace(",", ".")
+                        val payload = "${safeBg},${lastDirection},${safeDelta},${timestamp}"
+                        val manager = BleManager(context)
+                        BleWatchService.syncGlucoseToWatch(payload, context, manager, prefs)
+                    }
+                }
             )
 
             // ── 3. Watch Settings Card ──
@@ -297,20 +345,34 @@ fun MainScreen() {
                 nightMode = nightMode,
                 onNightModeChange = { nightMode = it },
                 isSyncing = syncingSettings,
-                syncResult = syncResult,
+                syncStatus = syncStatus,
                 onSyncSettings = {
+                    if (watchMac.isNullOrEmpty()) return@WatchSettingsCard
                     scope.launch {
                         syncingSettings = true
-                        syncResult = null
                         val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0}"
-                        val bleManager = BleManager(context)
-                        val result = bleManager.writeToCharacteristic(
-                            BleManager.CONFIG_CHAR_UUID,
-                            configPayload
-                        )
-                        syncResult = when (result) {
-                            is BleManager.BleResult.Success -> "✓ Settings synced!"
-                            is BleManager.BleResult.Error -> "✗ ${result.message}"
+                        val manager = BleManager(context)
+                        val result = manager.connectAndWrite(watchMac!!, BleManager.SETTINGS_CHAR_UUID, configPayload)
+                        if (result is BleManager.BleResult.Success) {
+                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Settings synced successfully").apply()
+                        } else if (result is BleManager.BleResult.Error) {
+                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync settings: ${result.message}").apply()
+                        }
+                        syncingSettings = false
+                    }
+                },
+                onSyncTime = {
+                    if (watchMac.isNullOrEmpty()) return@WatchSettingsCard
+                    scope.launch {
+                        syncingSettings = true
+                        val timestamp = System.currentTimeMillis() / 1000
+                        val timePayload = "TIME:$timestamp"
+                        val manager = BleManager(context)
+                        val result = manager.connectAndWrite(watchMac!!, BleManager.SETTINGS_CHAR_UUID, timePayload)
+                        if (result is BleManager.BleResult.Success) {
+                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Time synced successfully").apply()
+                        } else if (result is BleManager.BleResult.Error) {
+                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync time: ${result.message}").apply()
                         }
                         syncingSettings = false
                     }
@@ -318,6 +380,31 @@ fun MainScreen() {
             )
 
             Spacer(Modifier.height(24.dp))
+        }
+        
+        if (showScannerDialog) {
+            DeviceScannerDialog(
+                onDismiss = { showScannerDialog = false },
+                onDeviceSelected = { mac ->
+                    prefs.edit().putString(BleWatchService.KEY_WATCH_MAC, mac).apply()
+                    watchMac = mac
+                    showScannerDialog = false
+                    
+                    // Trigger immediate sync to verify connection
+                    scope.launch {
+                        syncingSettings = true
+                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0}"
+                        val manager = BleManager(context)
+                        val result = manager.connectAndWrite(mac, BleManager.SETTINGS_CHAR_UUID, configPayload)
+                        if (result is BleManager.BleResult.Success) {
+                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Settings synced successfully").apply()
+                        } else if (result is BleManager.BleResult.Error) {
+                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync: ${result.message}").apply()
+                        }
+                        syncingSettings = false
+                    }
+                }
+            )
         }
     }
 }
@@ -371,7 +458,14 @@ fun PermissionsWarningCard(onRequestPermissions: () -> Unit) {
 // ────────────────────────────────────────────────────────────────────────────────
 
 @Composable
-fun ServiceStatusCard(isRunning: Boolean, onToggle: () -> Unit) {
+fun ServiceStatusCard(
+    isRunning: Boolean, 
+    syncStatus: String, 
+    watchMac: String?,
+    isScanning: Boolean,
+    onScanClick: () -> Unit,
+    onToggle: () -> Unit
+) {
     val gradientColors = if (isRunning) {
         listOf(Color(0xFF004D40).copy(alpha = 0.4f), Color(0xFF00695C).copy(alpha = 0.15f))
     } else {
@@ -438,31 +532,78 @@ fun ServiceStatusCard(isRunning: Boolean, onToggle: () -> Unit) {
                                 color = if (isRunning) Color(0xFF81C784)
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (isRunning) {
+                                Text(
+                                    "Watch MAC: ${watchMac ?: "Not Paired"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (watchMac != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                                )
+                                Text(
+                                    "Status: $syncStatus",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (syncStatus.contains("Success"))
+                                        Color(0xFF4CAF50)
+                                    else if (syncStatus.contains("Failed"))
+                                        MaterialTheme.colorScheme.error
+                                    else
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 
-                    FilledTonalButton(
-                        onClick = onToggle,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (isRunning)
-                                MaterialTheme.colorScheme.error.copy(alpha = 0.15f)
-                            else
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-                        )
-                    ) {
-                        Icon(
-                            if (isRunning) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = if (isRunning) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (isRunning) "Stop" else "Start",
-                            color = if (isRunning) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.primary
-                        )
+                    Column(horizontalAlignment = Alignment.End) {
+                        FilledTonalButton(
+                            onClick = onToggle,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (isRunning)
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.15f)
+                                else
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                            )
+                        ) {
+                            Icon(
+                                if (isRunning) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (isRunning) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (isRunning) "Stop" else "Start",
+                                color = if (isRunning) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        
+                        Spacer(Modifier.height(8.dp))
+                        FilledTonalButton(
+                            onClick = onScanClick,
+                            enabled = !isScanning,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                            )
+                        ) {
+                            if (isScanning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Scanning...", fontSize = 12.sp)
+                            } else {
+                                Icon(
+                                    Icons.Outlined.Bluetooth,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (watchMac == null) "Pair Watch" else "Re-Pair", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
                     }
                 }
             }
@@ -475,7 +616,15 @@ fun ServiceStatusCard(isRunning: Boolean, onToggle: () -> Unit) {
 // ────────────────────────────────────────────────────────────────────────────────
 
 @Composable
-fun GlucoseDataCard(bg: String, direction: String, delta: String, lastSyncTime: Long) {
+fun GlucoseDataCard(
+    bg: String,
+    direction: String,
+    delta: String,
+    lastSyncTime: Long,
+    useMmol: Boolean,
+    onToggleUnits: () -> Unit,
+    onTestSync: () -> Unit
+) {
     val directionArrow = when (direction) {
         "DoubleUp" -> "⇈"
         "SingleUp" -> "↑"
@@ -486,6 +635,8 @@ fun GlucoseDataCard(bg: String, direction: String, delta: String, lastSyncTime: 
         "DoubleDown" -> "⇊"
         else -> "?"
     }
+
+    val unitLabel = if (useMmol) "mmol/L" else "mg/dL"
 
     val syncTimeFormatted = if (lastSyncTime > 0) {
         SimpleDateFormat("HH:mm:ss, MMM dd", Locale.getDefault()).format(Date(lastSyncTime))
@@ -501,21 +652,43 @@ fun GlucoseDataCard(bg: String, direction: String, delta: String, lastSyncTime: 
         )
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
-            // Header
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Outlined.Bluetooth,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "Last Glucose Data",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+            // Header with unit toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Outlined.Bluetooth,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Last Glucose Data",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                // Unit toggle button
+                FilledTonalButton(
+                    onClick = onToggleUnits,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                    ),
+                    modifier = Modifier.height(32.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                ) {
+                    Text(
+                        unitLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
 
             Spacer(Modifier.height(20.dp))
@@ -535,7 +708,7 @@ fun GlucoseDataCard(bg: String, direction: String, delta: String, lastSyncTime: 
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        "mg/dL",
+                        unitLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -575,22 +748,50 @@ fun GlucoseDataCard(bg: String, direction: String, delta: String, lastSyncTime: 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
             Spacer(Modifier.height(12.dp))
 
-            // Last sync time
+            // Last sync time & Test Sync button
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    Icons.Outlined.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    "Last watch sync: $syncTimeFormatted",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Last sync: $syncTimeFormatted",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onTestSync,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ),
+                    modifier = Modifier.height(32.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.Send,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Test Sync",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }
@@ -607,8 +808,9 @@ fun WatchSettingsCard(
     nightMode: Boolean,
     onNightModeChange: (Boolean) -> Unit,
     isSyncing: Boolean,
-    syncResult: String?,
-    onSyncSettings: () -> Unit
+    syncStatus: String?,
+    onSyncSettings: () -> Unit,
+    onSyncTime: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -723,12 +925,12 @@ fun WatchSettingsCard(
             Spacer(Modifier.height(20.dp))
 
             // ── Sync Result message ──
-            if (syncResult != null) {
+            if (syncStatus != null) {
                 Text(
-                    syncResult,
+                    syncStatus,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (syncResult.startsWith("✓"))
-                        Color(0xFF81C784) else MaterialTheme.colorScheme.error,
+                    color = if (syncStatus.contains("Success"))
+                        Color(0xFF81C784) else if (syncStatus.contains("Failed")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
             }
@@ -765,6 +967,143 @@ fun WatchSettingsCard(
                     Text("Sync Settings to Watch")
                 }
             }
+
+            Spacer(Modifier.height(8.dp))
+
+            // ── Sync Time Button ──
+            Button(
+                onClick = onSyncTime,
+                enabled = !isSyncing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    disabledContainerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                )
+            ) {
+                if (isSyncing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("Connecting to watch…")
+                } else {
+                    Icon(
+                        Icons.Outlined.Timer,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("Sync Time to Watch")
+                }
+            }
         }
     }
+}
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Device Scanner Dialog
+// ────────────────────────────────────────────────────────────────────────────────
+
+@Composable
+fun DeviceScannerDialog(
+    onDismiss: () -> Unit,
+    onDeviceSelected: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val devices = remember { mutableStateListOf<BluetoothDevice>() }
+    val bleManager = remember { BleManager(context) }
+
+    LaunchedEffect(Unit) {
+        bleManager.startScan { device, _ ->
+            // Add if not already in the list
+            if (devices.none { it.address == device.address }) {
+                devices.add(device)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            bleManager.stopScan()
+            onDismiss()
+        },
+        title = {
+            Text(
+                "Select ESPWatch",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+        },
+        text = {
+            Column {
+                if (devices.isEmpty()) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(16.dp))
+                        Text(
+                            "Scanning for devices...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.height(300.dp)) {
+                        items(devices) { device ->
+                            @Suppress("DEPRECATION")
+                            val name = device.name ?: "Unknown Device"
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        bleManager.stopScan()
+                                        onDeviceSelected(device.address)
+                                    }
+                                    .padding(vertical = 12.dp, horizontal = 8.dp)
+                            ) {
+                                Text(
+                                    name,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    device.address,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    bleManager.stopScan()
+                    onDismiss()
+                }
+            ) {
+                Text("Cancel", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        titleContentColor = MaterialTheme.colorScheme.primary,
+        textContentColor = MaterialTheme.colorScheme.onSurface
+    )
 }

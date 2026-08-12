@@ -7,6 +7,7 @@
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
     <!-- Legacy BLE Permissions (Android 11 / API 30 and below) -->
     <uses-permission android:name="android.permission.BLUETOOTH"
