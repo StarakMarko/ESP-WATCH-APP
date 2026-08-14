@@ -172,8 +172,10 @@ fun MainScreen() {
     var permissionsGranted by remember { mutableStateOf(false) }
 
     // ── Watch settings ──
-    var screenTimeout by remember { mutableFloatStateOf(15f) }
-    var nightMode by remember { mutableStateOf(false) }
+    var screenTimeout by remember { mutableFloatStateOf(prefs.getFloat("screen_timeout", 15f)) }
+    var nightMode by remember { mutableStateOf(prefs.getBoolean("night_mode", false)) }
+    var targetMax by remember { mutableFloatStateOf(prefs.getFloat("target_max", 10.0f)) }
+    var targetMin by remember { mutableFloatStateOf(prefs.getFloat("target_min", 3.9f)) }
     var syncingSettings by remember { mutableStateOf(false) }
     
     // ── BLE Sync & MAC ──
@@ -344,13 +346,27 @@ fun MainScreen() {
                 onTimeoutChange = { screenTimeout = it },
                 nightMode = nightMode,
                 onNightModeChange = { nightMode = it },
+                targetMax = targetMax,
+                onTargetMaxChange = { targetMax = it },
+                targetMin = targetMin,
+                onTargetMinChange = { targetMin = it },
                 isSyncing = syncingSettings,
                 syncStatus = syncStatus,
                 onSyncSettings = {
                     if (watchMac.isNullOrEmpty()) return@WatchSettingsCard
+                    
+                    prefs.edit()
+                        .putFloat("screen_timeout", screenTimeout)
+                        .putBoolean("night_mode", nightMode)
+                        .putFloat("target_max", targetMax)
+                        .putFloat("target_min", targetMin)
+                        .apply()
+
                     scope.launch {
                         syncingSettings = true
-                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0}"
+                        val maxStr = String.format(Locale.US, "%.1f", targetMax)
+                        val minStr = String.format(Locale.US, "%.1f", targetMin)
+                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0};MAX=${maxStr};MIN=${minStr};"
                         val manager = BleManager(context)
                         val result = manager.connectAndWrite(watchMac!!, BleManager.SETTINGS_CHAR_UUID, configPayload)
                         if (result is BleManager.BleResult.Success) {
@@ -391,9 +407,18 @@ fun MainScreen() {
                     showScannerDialog = false
                     
                     // Trigger immediate sync to verify connection
+                    prefs.edit()
+                        .putFloat("screen_timeout", screenTimeout)
+                        .putBoolean("night_mode", nightMode)
+                        .putFloat("target_max", targetMax)
+                        .putFloat("target_min", targetMin)
+                        .apply()
+
                     scope.launch {
                         syncingSettings = true
-                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0}"
+                        val maxStr = String.format(Locale.US, "%.1f", targetMax)
+                        val minStr = String.format(Locale.US, "%.1f", targetMin)
+                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0};MAX=${maxStr};MIN=${minStr};"
                         val manager = BleManager(context)
                         val result = manager.connectAndWrite(mac, BleManager.SETTINGS_CHAR_UUID, configPayload)
                         if (result is BleManager.BleResult.Success) {
@@ -807,6 +832,10 @@ fun WatchSettingsCard(
     onTimeoutChange: (Float) -> Unit,
     nightMode: Boolean,
     onNightModeChange: (Boolean) -> Unit,
+    targetMax: Float,
+    onTargetMaxChange: (Float) -> Unit,
+    targetMin: Float,
+    onTargetMinChange: (Float) -> Unit,
     isSyncing: Boolean,
     syncStatus: String?,
     onSyncSettings: () -> Unit,
@@ -921,6 +950,90 @@ fun WatchSettingsCard(
                     )
                 )
             }
+
+            Spacer(Modifier.height(16.dp))
+
+            // ── Target MAX ──
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    Icons.Outlined.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    "Target MAX (mmol/L)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    String.format(Locale.US, "%.1f", targetMax),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Slider(
+                value = targetMax,
+                onValueChange = onTargetMaxChange,
+                valueRange = 5.0f..20.0f,
+                steps = 149,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                )
+            )
+
+            Spacer(Modifier.height(8.dp))
+            
+            // ── Target MIN ──
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    Icons.Outlined.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    "Target MIN (mmol/L)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    String.format(Locale.US, "%.1f", targetMin),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Slider(
+                value = targetMin,
+                onValueChange = onTargetMinChange,
+                valueRange = 2.0f..8.0f,
+                steps = 59,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                )
+            )
 
             Spacer(Modifier.height(20.dp))
 

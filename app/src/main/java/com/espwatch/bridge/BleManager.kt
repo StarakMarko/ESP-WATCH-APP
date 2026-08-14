@@ -29,7 +29,7 @@ class BleManager(private val context: Context) {
         private const val TAG = "BleManager"
         
         // Timeout for connection when testing manual sync
-        private const val CONNECT_TIMEOUT_MS = 10000L 
+        private const val CONNECT_TIMEOUT_MS = 360000L // 6 minutes to allow autoConnect to catch the watch
         
         val SERVICE_UUID: UUID = UUID.fromString("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
         val DATA_CHAR_UUID: UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8")
@@ -155,7 +155,7 @@ class BleManager(private val context: Context) {
 
         try {
             return kotlinx.coroutines.withTimeout(CONNECT_TIMEOUT_MS) {
-                Log.d(TAG, "Connecting to ${device.address} (autoConnect=true, timeout=10s)...")
+                Log.d(TAG, "Connecting to ${device.address} (autoConnect=true, timeout=6m)...")
                 
                 // 1. Explicitly specify TRANSPORT_LE to avoid Android deciding to use BR/EDR
                 gatt = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
@@ -230,8 +230,10 @@ class BleManager(private val context: Context) {
                 BleResult.Success
             }
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            Log.e(TAG, "BLE connect/write timed out after 10000ms", e)
-            return BleResult.Error("Watch connection timed out (10s)")
+            Log.e(TAG, "BLE connect/write timed out after ${CONNECT_TIMEOUT_MS}ms", e)
+            return BleResult.Error("Watch connection timed out (${CONNECT_TIMEOUT_MS / 1000}s)")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e // Rethrow to allow proper coroutine cancellation
         } catch (e: SecurityException) {
             Log.e(TAG, "BLE SecurityException (missing permissions?)", e)
             return BleResult.Error("Missing BLE permissions")

@@ -296,9 +296,14 @@ class BleWatchService : Service() {
                 return@launch
             }
             
+            val targetMax = prefs.getFloat("target_max", 10.0f)
+            val targetMin = prefs.getFloat("target_min", 3.9f)
+            
             val timeoutClamped = timeout.coerceIn(5, 60)
             val night = if (nightMode) 1 else 0
-            val payload = "CONF:TIMEOUT=$timeoutClamped;NIGHT=$night"
+            val maxStr = String.format(Locale.US, "%.1f", targetMax)
+            val minStr = String.format(Locale.US, "%.1f", targetMin)
+            val payload = "CONF:TIMEOUT=$timeoutClamped;NIGHT=$night;MAX=$maxStr;MIN=$minStr;"
             
             Log.d(TAG, "Syncing settings: $payload")
             val result = bleManager.connectAndWrite(mac, BleManager.SETTINGS_CHAR_UUID, payload)
