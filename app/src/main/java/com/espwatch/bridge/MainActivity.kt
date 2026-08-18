@@ -44,7 +44,9 @@ import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material.icons.outlined.Watch
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Button
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -57,6 +59,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -72,6 +77,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -90,11 +99,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+data class AlarmState(
+    val time: String,
+    val daysBitmask: Int,
+    val enabled: Boolean
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -174,9 +190,23 @@ fun MainScreen() {
     // ── Watch settings ──
     var screenTimeout by remember { mutableFloatStateOf(prefs.getFloat("screen_timeout", 15f)) }
     var nightMode by remember { mutableStateOf(prefs.getBoolean("night_mode", false)) }
-    var targetMax by remember { mutableFloatStateOf(prefs.getFloat("target_max", 10.0f)) }
-    var targetMin by remember { mutableFloatStateOf(prefs.getFloat("target_min", 3.9f)) }
+    var targetMax by remember { mutableStateOf(prefs.getFloat("target_max", 10.0f).toString()) }
+    var targetMin by remember { mutableStateOf(prefs.getFloat("target_min", 3.9f).toString()) }
+    val alarmStates = remember {
+        val count = prefs.getInt("alarm_count", 0)
+        val initialList = if (count > 0) {
+            List(count) { i ->
+                AlarmState(
+                    prefs.getString("alarm_${i}_time", "07:30") ?: "07:30",
+                    prefs.getInt("alarm_${i}_days", 62),
+                    prefs.getBoolean("alarm_${i}_enabled", false)
+                )
+            }
+        } else emptyList()
+        mutableStateListOf(*initialList.toTypedArray())
+    }
     var syncingSettings by remember { mutableStateOf(false) }
+    var currentSyncJob by remember { mutableStateOf<Job?>(null) }
     
     // ── BLE Sync & MAC ──
     var syncStatus by remember { mutableStateOf(prefs.getString(BleWatchService.KEY_SYNC_STATUS, "Waiting...")) }
@@ -350,47 +380,98 @@ fun MainScreen() {
                 onTargetMaxChange = { targetMax = it },
                 targetMin = targetMin,
                 onTargetMinChange = { targetMin = it },
+                alarmStates = alarmStates,
+                onAlarmStateChange = { index, newState ->
+                    alarmStates[index] = newState
+                },
+                onAddAlarm = {
+                    if (alarmStates.size < 10) {
+                        alarmStates.add(AlarmState("07:30", 127, false))
+                    }
+                },
+                onDeleteAlarm = { index ->
+                    if (index in alarmStates.indices) {
+                        alarmStates.removeAt(index)
+                    }
+                },
                 isSyncing = syncingSettings,
+                onCancelSync = {
+                    currentSyncJob?.cancel()
+                    currentSyncJob = null
+                    syncingSettings = false
+                    syncStatus = "Sync cancelled"
+                },
                 syncStatus = syncStatus,
                 onSyncSettings = {
                     if (watchMac.isNullOrEmpty()) return@WatchSettingsCard
                     
-                    prefs.edit()
-                        .putFloat("screen_timeout", screenTimeout)
-                        .putBoolean("night_mode", nightMode)
-                        .putFloat("target_max", targetMax)
-                        .putFloat("target_min", targetMin)
-                        .apply()
+                    val maxVal = targetMax.toFloatOrNull() ?: 10.0f
+                    val minVal = targetMin.toFloatOrNull() ?: 3.9f
 
-                    scope.launch {
-                        syncingSettings = true
-                        val maxStr = String.format(Locale.US, "%.1f", targetMax)
-                        val minStr = String.format(Locale.US, "%.1f", targetMin)
-                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0};MAX=${maxStr};MIN=${minStr};"
-                        val manager = BleManager(context)
-                        val result = manager.connectAndWrite(watchMac!!, BleManager.SETTINGS_CHAR_UUID, configPayload)
-                        if (result is BleManager.BleResult.Success) {
-                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Settings synced successfully").apply()
-                        } else if (result is BleManager.BleResult.Error) {
-                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync settings: ${result.message}").apply()
+                    val editor = prefs.edit()
+                    editor.putFloat("screen_timeout", screenTimeout)
+                    editor.putBoolean("night_mode", nightMode)
+                    editor.putFloat("target_max", maxVal)
+                    editor.putFloat("target_min", minVal)
+                    editor.putInt("alarm_count", alarmStates.size)
+                    alarmStates.forEachIndexed { i, state ->
+                        editor.putBoolean("alarm_${i}_enabled", state.enabled)
+                        editor.putString("alarm_${i}_time", state.time)
+                        editor.putInt("alarm_${i}_days", state.daysBitmask)
+                    }
+                    editor.apply()
+
+                    currentSyncJob = scope.launch {
+                        try {
+                            syncingSettings = true
+                            val maxStr = String.format(Locale.US, "%.1f", maxVal)
+                            val minStr = String.format(Locale.US, "%.1f", minVal)
+                            
+                            var configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0};MAX=${maxStr};MIN=${minStr};ALMCLEAR=1;"
+                            alarmStates.forEachIndexed { i, state ->
+                                val stateEnabled = if (state.enabled) 1 else 0
+                                configPayload += "ALM$i=${state.time},${state.daysBitmask},${stateEnabled};"
+                            }
+                            
+                            val timestamp = System.currentTimeMillis() / 1000
+                            val timePayload = "TIME:$timestamp"
+                            
+                            val manager = BleManager(context)
+                            val writes = listOf(
+                                Pair(BleManager.SETTINGS_CHAR_UUID, timePayload),
+                                Pair(BleManager.SETTINGS_CHAR_UUID, configPayload)
+                            )
+                            val result = manager.connectAndWriteMultiple(watchMac!!, writes)
+                            
+                            if (result is BleManager.BleResult.Success) {
+                                prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Settings synced successfully").apply()
+                            } else if (result is BleManager.BleResult.Error) {
+                                prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync settings: ${result.message}").apply()
+                            }
+                        } finally {
+                            syncingSettings = false
+                            currentSyncJob = null
                         }
-                        syncingSettings = false
                     }
                 },
                 onSyncTime = {
                     if (watchMac.isNullOrEmpty()) return@WatchSettingsCard
-                    scope.launch {
-                        syncingSettings = true
-                        val timestamp = System.currentTimeMillis() / 1000
-                        val timePayload = "TIME:$timestamp"
-                        val manager = BleManager(context)
-                        val result = manager.connectAndWrite(watchMac!!, BleManager.SETTINGS_CHAR_UUID, timePayload)
-                        if (result is BleManager.BleResult.Success) {
-                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Time synced successfully").apply()
-                        } else if (result is BleManager.BleResult.Error) {
-                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync time: ${result.message}").apply()
+                    currentSyncJob = scope.launch {
+                        try {
+                            syncingSettings = true
+                            val timestamp = System.currentTimeMillis() / 1000
+                            val timePayload = "TIME:$timestamp"
+                            val manager = BleManager(context)
+                            val result = manager.connectAndWrite(watchMac!!, BleManager.SETTINGS_CHAR_UUID, timePayload)
+                            if (result is BleManager.BleResult.Success) {
+                                prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Time synced successfully").apply()
+                            } else if (result is BleManager.BleResult.Error) {
+                                prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync time: ${result.message}").apply()
+                            }
+                        } finally {
+                            syncingSettings = false
+                            currentSyncJob = null
                         }
-                        syncingSettings = false
                     }
                 }
             )
@@ -407,26 +488,51 @@ fun MainScreen() {
                     showScannerDialog = false
                     
                     // Trigger immediate sync to verify connection
-                    prefs.edit()
-                        .putFloat("screen_timeout", screenTimeout)
-                        .putBoolean("night_mode", nightMode)
-                        .putFloat("target_max", targetMax)
-                        .putFloat("target_min", targetMin)
-                        .apply()
+                    val maxVal = targetMax.toFloatOrNull() ?: 10.0f
+                    val minVal = targetMin.toFloatOrNull() ?: 3.9f
+                    val editor = prefs.edit()
+                    editor.putFloat("screen_timeout", screenTimeout)
+                    editor.putBoolean("night_mode", nightMode)
+                    editor.putFloat("target_max", maxVal)
+                    editor.putFloat("target_min", minVal)
+                    editor.putInt("alarm_count", alarmStates.size)
+                    alarmStates.forEachIndexed { i, state ->
+                        editor.putBoolean("alarm_${i}_enabled", state.enabled)
+                        editor.putString("alarm_${i}_time", state.time)
+                        editor.putInt("alarm_${i}_days", state.daysBitmask)
+                    }
+                    editor.apply()
 
-                    scope.launch {
-                        syncingSettings = true
-                        val maxStr = String.format(Locale.US, "%.1f", targetMax)
-                        val minStr = String.format(Locale.US, "%.1f", targetMin)
-                        val configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0};MAX=${maxStr};MIN=${minStr};"
-                        val manager = BleManager(context)
-                        val result = manager.connectAndWrite(mac, BleManager.SETTINGS_CHAR_UUID, configPayload)
-                        if (result is BleManager.BleResult.Success) {
-                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Settings synced successfully").apply()
-                        } else if (result is BleManager.BleResult.Error) {
-                            prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync: ${result.message}").apply()
+                    currentSyncJob = scope.launch {
+                        try {
+                            syncingSettings = true
+                            val maxStr = String.format(Locale.US, "%.1f", maxVal)
+                            val minStr = String.format(Locale.US, "%.1f", minVal)
+                            var configPayload = "CONF:TIMEOUT=${screenTimeout.toInt()};NIGHT=${if (nightMode) 1 else 0};MAX=${maxStr};MIN=${minStr};ALMCLEAR=1;"
+                            alarmStates.forEachIndexed { i, state ->
+                                val stateEnabled = if (state.enabled) 1 else 0
+                                configPayload += "ALM$i=${state.time},${state.daysBitmask},${stateEnabled};"
+                            }
+                            
+                            val timestamp = System.currentTimeMillis() / 1000
+                            val timePayload = "TIME:$timestamp"
+                            
+                            val manager = BleManager(context)
+                            val writes = listOf(
+                                Pair(BleManager.SETTINGS_CHAR_UUID, timePayload),
+                                Pair(BleManager.SETTINGS_CHAR_UUID, configPayload)
+                            )
+                            val result = manager.connectAndWriteMultiple(mac, writes)
+                            
+                            if (result is BleManager.BleResult.Success) {
+                                prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Settings synced successfully").apply()
+                            } else if (result is BleManager.BleResult.Error) {
+                                prefs.edit().putString(BleWatchService.KEY_SYNC_STATUS, "Failed to sync: ${result.message}").apply()
+                            }
+                        } finally {
+                            syncingSettings = false
+                            currentSyncJob = null
                         }
-                        syncingSettings = false
                     }
                 }
             )
@@ -832,15 +938,21 @@ fun WatchSettingsCard(
     onTimeoutChange: (Float) -> Unit,
     nightMode: Boolean,
     onNightModeChange: (Boolean) -> Unit,
-    targetMax: Float,
-    onTargetMaxChange: (Float) -> Unit,
-    targetMin: Float,
-    onTargetMinChange: (Float) -> Unit,
+    targetMax: String,
+    onTargetMaxChange: (String) -> Unit,
+    targetMin: String,
+    onTargetMinChange: (String) -> Unit,
+    alarmStates: List<AlarmState>,
+    onAlarmStateChange: (Int, AlarmState) -> Unit,
+    onAddAlarm: () -> Unit,
+    onDeleteAlarm: (Int) -> Unit,
     isSyncing: Boolean,
+    onCancelSync: () -> Unit,
     syncStatus: String?,
     onSyncSettings: () -> Unit,
     onSyncTime: () -> Unit
 ) {
+    val context = LocalContext.current
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -896,8 +1008,8 @@ fun WatchSettingsCard(
             Slider(
                 value = screenTimeout,
                 onValueChange = onTimeoutChange,
-                valueRange = 5f..30f,
-                steps = 24,
+                valueRange = 5f..60f,
+                steps = 54,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
@@ -958,40 +1070,15 @@ fun WatchSettingsCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    Icons.Outlined.Warning,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    "Target MAX (mmol/L)",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    String.format(Locale.US, "%.1f", targetMax),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
+                OutlinedTextField(
+                    value = targetMax,
+                    onValueChange = onTargetMaxChange,
+                    label = { Text("Target MAX (mmol/L)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
                 )
             }
-
-            Slider(
-                value = targetMax,
-                onValueChange = onTargetMaxChange,
-                valueRange = 5.0f..20.0f,
-                steps = 149,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                )
-            )
 
             Spacer(Modifier.height(8.dp))
             
@@ -1000,40 +1087,126 @@ fun WatchSettingsCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    Icons.Outlined.Warning,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    "Target MIN (mmol/L)",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    String.format(Locale.US, "%.1f", targetMin),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
+                OutlinedTextField(
+                    value = targetMin,
+                    onValueChange = onTargetMinChange,
+                    label = { Text("Target MIN (mmol/L)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
                 )
             }
 
-            Slider(
-                value = targetMin,
-                onValueChange = onTargetMinChange,
-                valueRange = 2.0f..8.0f,
-                steps = 59,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+            Spacer(Modifier.height(16.dp))
+
+            // ── Multi-Alarms ──
+            // ── Multi-Alarms ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Alarms",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
-            )
+                if (alarmStates.size < 10) {
+                    TextButton(onClick = onAddAlarm) {
+                        Text("+ Add")
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            
+            val days = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+            
+            for (i in alarmStates.indices) {
+                val state = alarmStates[i]
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                        .background(
+                            MaterialTheme.colorScheme.surface,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            state.time,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.clickable {
+                                val parts = state.time.split(":")
+                                val hour = parts.getOrNull(0)?.toIntOrNull() ?: 7
+                                val min = parts.getOrNull(1)?.toIntOrNull() ?: 30
+                                android.app.TimePickerDialog(
+                                    context,
+                                    { _, hourOfDay, minute ->
+                                        onAlarmStateChange(i, state.copy(time = String.format(Locale.US, "%02d:%02d", hourOfDay, minute)))
+                                    },
+                                    hour,
+                                    min,
+                                    true
+                                ).show()
+                            }
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { onDeleteAlarm(i) }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error)
+                            }
+                            Switch(
+                                checked = state.enabled,
+                                onCheckedChange = { 
+                                    onAlarmStateChange(i, state.copy(enabled = it))
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.primary,
+                                    checkedTrackColor = MaterialTheme.colorScheme.primaryContainer,
+                                    uncheckedThumbColor = MaterialTheme.colorScheme.outline,
+                                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                                )
+                            )
+                        }
+                    }
+                    
+                    Spacer(Modifier.height(8.dp))
+                    
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        days.forEachIndexed { dayIndex, dayName ->
+                            val isSelected = (state.daysBitmask and (1 shl dayIndex)) != 0
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    val newBitmask = if (isSelected) {
+                                        state.daysBitmask and (1 shl dayIndex).inv()
+                                    } else {
+                                        state.daysBitmask or (1 shl dayIndex)
+                                    }
+                                    onAlarmStateChange(i, state.copy(daysBitmask = newBitmask))
+                                },
+                                label = { Text(dayName, fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            )
+                        }
+                    }
+                }
+            }
 
             Spacer(Modifier.height(20.dp))
 
@@ -1113,6 +1286,30 @@ fun WatchSettingsCard(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text("Sync Time to Watch")
+                }
+            }
+
+            // ── Cancel Sync Button ──
+            if (isSyncing) {
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onCancelSync,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.15f),
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Icon(
+                        Icons.Outlined.Stop,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("Cancel Sync")
                 }
             }
         }

@@ -119,8 +119,8 @@ class BleWatchService : Service() {
             val timePayload = "TIME:$realTimestamp"
 
             val writes = listOf(
-                Pair(BleManager.DATA_CHAR_UUID, finalPayload),
-                Pair(BleManager.SETTINGS_CHAR_UUID, timePayload)
+                Pair(BleManager.SETTINGS_CHAR_UUID, timePayload),
+                Pair(BleManager.DATA_CHAR_UUID, finalPayload)
             )
 
             val result = bleManager.connectAndWriteMultiple(mac, writes)
@@ -298,15 +298,29 @@ class BleWatchService : Service() {
             
             val targetMax = prefs.getFloat("target_max", 10.0f)
             val targetMin = prefs.getFloat("target_min", 3.9f)
-            
             val timeoutClamped = timeout.coerceIn(5, 60)
             val night = if (nightMode) 1 else 0
             val maxStr = String.format(Locale.US, "%.1f", targetMax)
             val minStr = String.format(Locale.US, "%.1f", targetMin)
-            val payload = "CONF:TIMEOUT=$timeoutClamped;NIGHT=$night;MAX=$maxStr;MIN=$minStr;"
             
-            Log.d(TAG, "Syncing settings: $payload")
-            val result = bleManager.connectAndWrite(mac, BleManager.SETTINGS_CHAR_UUID, payload)
+            var payload = "CONF:TIMEOUT=$timeoutClamped;NIGHT=$night;MAX=$maxStr;MIN=$minStr;ALMCLEAR=1;"
+            val alarmCount = prefs.getInt("alarm_count", 0)
+            for (i in 0 until alarmCount) {
+                val stateEnabled = if (prefs.getBoolean("alarm_${i}_enabled", false)) 1 else 0
+                val stateTime = prefs.getString("alarm_${i}_time", "07:30") ?: "07:30"
+                val stateDays = prefs.getInt("alarm_${i}_days", 62)
+                payload += "ALM$i=$stateTime,$stateDays,$stateEnabled;"
+            }
+            
+            val timestamp = System.currentTimeMillis() / 1000
+            val timePayload = "TIME:$timestamp"
+            
+            Log.d(TAG, "Syncing settings: $payload and $timePayload")
+            val writes = listOf(
+                Pair(BleManager.SETTINGS_CHAR_UUID, timePayload),
+                Pair(BleManager.SETTINGS_CHAR_UUID, payload)
+            )
+            val result = bleManager.connectAndWriteMultiple(mac, writes)
             if (result is BleManager.BleResult.Success) {
                 Log.d(TAG, "✓ Settings synced successfully")
             } else {
